@@ -1,0 +1,38 @@
+default_server = "lab"
+branch = "lab/{name}"
+
+[servers.lab]
+provider = "forge"
+token = "${FORGE_TOKEN}"
+organization = "acme"
+server = 100
+domain = "example.dev"
+max_environments = 2
+redis = { first = 2, last = 7, variables = ["REDIS_DB", "REDIS_CACHE_DB"] }
+templates = { api = 11, suite = 12 }
+
+[servers.lab.database]
+driver = "zfs"
+database = "app"
+refresh = { backup = "cat /backups/latest.sql", at = "03:00", timezone = "Pacific/Auckland" }
+
+[source_control.github]
+provider = "github"
+token = "${GITHUB_TOKEN}"
+
+[sites.api]
+repository = "acme/api"
+subdomain = "api-{name}"
+database = true
+redis = true
+env = { APP_ENV = "staging", FRONTEND_URL = "{sites.suite.url}", CACHE_PREFIX = "{name}_" }
+
+[sites.suite]
+repository = "acme/suite"
+subdomain = "suite-{name}"
+lets_encrypt = false
+env = { VITE_API_URL = "{sites.api.url}" }
+
+[cleaning.tables]
+countries = { name = "keep" }
+users = { name = "name", email = "email", password = "password", remember_token = "null" }

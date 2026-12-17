@@ -1,0 +1,18 @@
+[Unit]
+Description=Private PostgreSQL for cleaning a production backup
+After=network.target
+
+[Service]
+Type=simple
+User=postgres
+Group=postgres
+# Change 17 to the PostgreSQL version installed on the server.
+ExecStart=/usr/lib/postgresql/17/bin/postgres -D /var/lib/preview-environments-cleaning -c config_file=/etc/preview-environments/postgresql.conf -c unix_socket_directories=/run/preview-environments-cleaning
+KillMode=mixed
+KillSignal=SIGINT
+TimeoutStartSec=300
+TimeoutStopSec=900
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+NoNewPrivileges=true

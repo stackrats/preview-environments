@@ -1,0 +1,41 @@
+default_server = "lab"
+branch = "lab/{name}"
+
+[servers.lab]
+provider = "forge"
+token = "${FORGE_TOKEN}"
+organization = "acme"
+server = 100
+domain = "example.dev"
+templates = { api = 11 }
+
+[servers.lab.database]
+driver = "zfs"
+database = "app"
+refresh = { backup = "cat /backups/latest.sql", clean_on = "preview@cleaner.example.dev" }
+
+[servers.spare]
+provider = "forge"
+token = "${FORGE_TOKEN}"
+organization = "acme"
+server = 101
+domain = "spare.example.dev"
+templates = { api = 21 }
+
+[servers.spare.database]
+driver = "zfs"
+database = "app"
+refresh = { backup = "aws s3 cp s3://acme-backups/cleaned.sql -", already_clean = true }
+
+[source_control.github]
+provider = "github"
+token = "${GITHUB_TOKEN}"
+
+[sites.api]
+repository = "acme/api"
+subdomain = "api-{name}"
+database = true
+
+[cleaning.tables]
+countries = { name = "keep" }
+users = { name = "name", email = "email", password = "password", remember_token = "null" }

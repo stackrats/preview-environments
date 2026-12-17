@@ -1,0 +1,128 @@
+# Preview environments config. Copy this to preview-environments.toml (or point
+# PREVIEW_CONFIG at it) and run `preview:check` after every change.
+#
+# Placeholders in braces are filled in for each environment:
+#   {name}                 the environment's name, such as `demo`
+#   {site}                 the site's key, such as `api`
+#   {server.domain}        the server's domain
+#   {sites.<key>.domain}   another site's domain, such as {sites.api.domain}
+#   {sites.<key>.url}      another site's URL, such as {sites.api.url}
+#
+# ${NAME} reads NAME from .env, so tokens stay out of this file.
+
+# The branch made in every repository for each environment.
+branch = "lab/{name}"
+
+# The server new environments go on when nobody picks one.
+default_server = "lab"
+
+[servers.lab]
+provider = "forge"
+token = "${FORGE_TOKEN}"
+organization = "acme" # the slug in your Forge organization's URL
+server = 123456 # the lab server's Forge ID
+domain = "lab.acme.dev" # sites are made under this domain
+max_environments = 4
+# user = "forge"                 # the Linux user new sites share
+# lets_encrypt = true            # ask for a certificate for every new site
+# domain_mode = "custom"         # or "on-forge" for Forge's own domains
+
+# Each environment gets its own block of Redis database numbers, taken from
+# `first` to `last`, one for each variable listed.
+redis = { first = 2, last = 15, variables = ["REDIS_DB", "REDIS_CACHE_DB"] }
+
+# zfs gives every environment an instant copy of the cleaned golden database.
+# Use driver = "empty" for an empty database on the server's own database
+# server instead. `engine` is mariadb, mysql, postgresql or sqlite: whichever
+# production uses. SQLite needs zfs.
+[servers.lab.database]
+driver = "zfs"
+engine = "mariadb"
+database = "acme" # the database name inside the golden copy
+# helper = "/usr/local/sbin/preview-environments-zfs"
+# socket = "/run/preview-environments/{name}/mysqld.sock"  # for PostgreSQL, the socket's folder
+
+# Where the golden copy comes from. At `at` every night, and whenever someone
+# presses "Refresh now", `backup` runs and must print the newest production
+# backup as SQL. For PostgreSQL, make it with --no-owner --no-privileges, or
+# print it with pg_restore --no-owner --no-privileges -f - for a custom-format
+# dump. For SQLite, print it with sqlite3 latest.sqlite .dump. The backup is
+# loaded into a private database the sites can't reach, cleaned with the
+# rules under [cleaning], and only then copied into the golden copy. Leave
+# `at` out to refresh only when someone asks.
+[servers.lab.database.refresh]
+backup = "aws s3 cp s3://acme-backups/latest.sql.gz - | gunzip"
+at = "03:00"
+timezone = "Pacific/Auckland"
+# clean_on = "preview@cleaner.acme.dev"  # clean on another server, over SSH
+# already_clean = true                    # the backup is cleaned elsewhere; load it as it is
+
+# The Forge site each environment's sites are copied from: its settings,
+# .env and deploy script. These sites are never changed.
+[servers.lab.templates]
+api = 2000001
+suite = 2000002
+
+[source_control.github]
+provider = "github"
+token = "${GITHUB_TOKEN}"
+
+[sites.api]
+repository = "acme/api"
+subdomain = "api-{name}"
+from = "main"
+database = true
+redis = true
+# isolated_user = "api-{name}"  # give each environment's site its own Linux user
+# horizon = true                # Horizon and the scheduler follow the template
+# scheduler = true              # site; set these to override it
+
+[sites.api.env]
+APP_ENV = "staging"
+FRONTEND_URL = "{sites.suite.url}"
+SESSION_DOMAIN = ".{server.domain}"
+SANCTUM_STATEFUL_DOMAINS = "{sites.suite.domain}"
+HORIZON_PREFIX = "{name}_horizon:"
+CACHE_PREFIX = "{name}_"
+
+[sites.suite]
+repository = "acme/suite"
+subdomain = "suite-{name}"
+from = "main"
+
+[sites.suite.env]
+VITE_API_URL = "{sites.api.url}"
+
+# How each table in the backup is cleaned before it reaches the golden copy.
+# Every table must be listed, and every column that looks personal (names,
+# emails, phones, addresses, tokens and so on) needs a rule, or the refresh
+# stops and says what's missing. Laravel's own tables (migrations, cache,
+# jobs, sessions, password resets, tokens, Pulse, Telescope) have sensible
+# defaults.
+#
+# A table can be "keep", "empty", or a list of column rules:
+#   keep      leave the column as it is
+#   null      set it to NULL
+#   empty     set it to ''
+#   name      Person 12
+#   email     person-12@example.test
+#   phone     000 0000012
+#   address   12 Example Street
+#   password  the hash of "password"
+#   { value = "..." }  the same text for every row
+#   { sql = "..." }    any SQL expression, such as "LEFT(notes, 0)"
+# name, email, phone and address use the row's `id`. A column that's NULL stays NULL.
+# On PostgreSQL, write a table outside the public schema with its schema,
+# such as "audit.logs" = "empty".
+[cleaning.tables]
+countries = { name = "keep" }
+failed_logins = "empty"
+products = "keep"
+
+[cleaning.tables.users]
+name = "name"
+email = "email"
+password = "password"
+remember_token = "null"
+two_factor_secret = "null"
+two_factor_recovery_codes = "null"

@@ -1,0 +1,23 @@
+[Unit]
+Description=MariaDB for preview environment %i
+After=network.target zfs-mount.service
+RequiresMountsFor=/var/lib/preview-environments/%i
+
+[Service]
+Type=notify
+User=mysql
+Group=mysql
+RuntimeDirectory=preview-environments/%i
+RuntimeDirectoryMode=0755
+ExecStart=/usr/sbin/mariadbd --defaults-file=/etc/preview-environments/mariadb.cnf --datadir=/var/lib/preview-environments/%i --socket=/run/preview-environments/%i/mysqld.sock --pid-file=/run/preview-environments/%i/mysqld.pid
+TimeoutStartSec=300
+TimeoutStopSec=300
+Restart=on-abnormal
+LimitNOFILE=32768
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

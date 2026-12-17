@@ -1,0 +1,59 @@
+default_server = "postgres"
+branch = "lab/{name}"
+
+[servers.postgres]
+provider = "forge"
+token = "${FORGE_TOKEN}"
+organization = "acme"
+server = 100
+domain = "example.dev"
+templates = { api = 11 }
+
+[servers.postgres.database]
+driver = "zfs"
+engine = "postgresql"
+database = "app"
+refresh = { backup = "pg_restore --no-owner --no-privileges -f - /backups/latest.dump" }
+
+[servers.mysql]
+provider = "forge"
+token = "${FORGE_TOKEN}"
+organization = "acme"
+server = 101
+domain = "mysql.example.dev"
+templates = { api = 21 }
+
+[servers.mysql.database]
+driver = "zfs"
+engine = "mysql"
+database = "app"
+refresh = { backup = "cat /backups/latest.sql" }
+
+[servers.sqlite]
+provider = "forge"
+token = "${FORGE_TOKEN}"
+organization = "acme"
+server = 102
+domain = "sqlite.example.dev"
+templates = { api = 31 }
+
+[servers.sqlite.database]
+driver = "zfs"
+engine = "sqlite"
+database = "database"
+refresh = { backup = "sqlite3 /backups/latest.sqlite .dump" }
+
+[source_control.github]
+provider = "github"
+token = "${GITHUB_TOKEN}"
+
+[sites.api]
+repository = "acme/api"
+subdomain = "api-{name}"
+database = true
+
+[cleaning.tables]
+countries = { name = "keep" }
+sessions = "empty"
+orders = "keep"
+users = { name = "name", email = "email", password = "password", remember_token = "null" }

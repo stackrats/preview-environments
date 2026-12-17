@@ -1,0 +1,13 @@
+# Copy to /etc/preview-environments/zfs.conf (owned by root, mode 0644).
+
+# The database the copies run: mariadb, mysql, postgresql or sqlite. It must match
+# the engine in the app's config, and the golden copy must have been made
+# with it.
+ENGINE=mariadb
+
+# The dataset that holds the cleaned golden copy. Each snapshot of it is a
+# version that new environments can be cloned from; the newest one is used.
+GOLDEN=lab/golden
+
+# The dataset that environment copies are cloned under.
+ENVIRONMENTS=lab/environments

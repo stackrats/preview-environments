@@ -1,0 +1,15 @@
+[Unit]
+Description=Private MySQL for cleaning a production backup
+After=network.target
+
+[Service]
+Type=simple
+User=mysql
+Group=mysql
+ExecStart=/usr/sbin/mysqld --defaults-file=/etc/preview-environments/mysql.cnf --datadir=/var/lib/preview-environments-cleaning --socket=/run/preview-environments-cleaning/mysqld.sock --pid-file=/run/preview-environments-cleaning/mysqld.pid
+TimeoutStartSec=300
+TimeoutStopSec=900
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+NoNewPrivileges=true

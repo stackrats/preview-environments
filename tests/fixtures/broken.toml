@@ -1,0 +1,33 @@
+default_server = "missing"
+branch = "lab"
+
+[servers.lab]
+provider = "cloudy"
+token = "${NOT_SET_ANYWHERE}"
+domain = "example.dev"
+database = { driver = "zfs", engine = "oracle" }
+templates = { api = 11 }
+
+[servers.files]
+provider = "forge"
+token = "${FORGE_TOKEN}"
+organization = "acme"
+server = 102
+domain = "files.example.dev"
+database = { driver = "empty", engine = "sqlite" }
+templates = { api = 31 }
+
+[source_control.github]
+provider = "github"
+token = "${GITHUB_TOKEN}"
+
+[sites.api]
+repository = "acme/api"
+subdomain = "api"
+redis = true
+env = { FRONTEND_URL = "{sites.web.url}" }
+
+[cleaning.tables]
+users = { email = "scramble", phone = { value = "1", sql = "NULL" } }
+"bad name" = "keep"
+orders = 12

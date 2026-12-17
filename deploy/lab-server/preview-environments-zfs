@@ -1,0 +1,528 @@
+#!/usr/bin/env bash
+#
+# Manages the database copies for preview environments. Runs as root through
+# sudo, so every argument is checked before it reaches zfs, systemctl or the
+# database. Works with MariaDB, MySQL, PostgreSQL or SQLite, as ENGINE in
+# zfs.conf says. SQLite has no server: each copy is a folder holding the
+# database file, shared with the sites' Linux users through file permissions.
+#
+#   check   <engine>
+#   create  <environment> <database> <user>...
+#   reset   <environment> <database> <user>...
+#   save    <environment> <save point>
+#   restore <environment> <save point>
+#   forget  <environment> <save point>
+#   destroy <environment>
+#   prune
+#   golden-open  <database>   (lets the calling user load a new golden copy)
+#   golden-close <database>   (snapshots it as the newest version)
+#   golden-abort              (stops loading and puts back the newest version)
+
+set -euo pipefail
+umask 022
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+cd /
+
+readonly CONFIG=/etc/preview-environments/zfs.conf
+readonly DATA_ROOT=/var/lib/preview-environments
+readonly RUN_ROOT=/run/preview-environments
+readonly OWNER=preview_owner
+
+GOLDEN=
+ENVIRONMENTS=
+ENGINE=
+
+fail() {
+    echo "$*" >&2
+    exit 1
+}
+
+usage() {
+    fail "usage: $(basename "$0") check <engine> | create|reset <environment> <database> <user>... | save|restore|forget <environment> <save point> | destroy <environment> | prune | golden-open|golden-close <database> | golden-abort"
+}
+
+valid_engine() { [[ $1 =~ ^(mariadb|mysql|postgresql|sqlite)$ ]]; }
+valid_environment() { [[ $1 =~ ^[a-z0-9-]{1,20}$ ]]; }
+valid_database() { [[ $1 =~ ^[A-Za-z0-9_]{1,63}$ ]]; }
+valid_user() { [[ $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; }
+valid_point() { [[ $1 =~ ^[a-z0-9-]{1,40}$ ]]; }
+valid_dataset() { [[ $1 =~ ^[A-Za-z0-9_.:-]+(/[A-Za-z0-9_.:-]+)*$ && $1 != *..* ]]; }
+
+read_config() {
+    [[ -f $CONFIG ]] || fail "$CONFIG is missing; copy zfs.conf.example there"
+    [[ $(stat -c %u "$CONFIG") == 0 ]] || fail "$CONFIG must be owned by root"
+    [[ $(stat -c %A "$CONFIG") != ?????w???? && $(stat -c %A "$CONFIG") != ????????w? ]] ||
+        fail "$CONFIG must only be writable by root"
+
+    local key value
+    while IFS='=' read -r key value || [[ -n $key ]]; do
+        case $key in
+            GOLDEN) GOLDEN=$value ;;
+            ENVIRONMENTS) ENVIRONMENTS=$value ;;
+            ENGINE) ENGINE=$value ;;
+            '' | \#*) ;;
+            *) fail "$CONFIG has an unknown setting: $key" ;;
+        esac
+    done <"$CONFIG"
+
+    valid_dataset "$GOLDEN" || fail "GOLDEN in $CONFIG must be a dataset name, such as lab/golden"
+    valid_dataset "$ENVIRONMENTS" || fail "ENVIRONMENTS in $CONFIG must be a dataset name, such as lab/environments"
+    valid_engine "$ENGINE" || fail "ENGINE in $CONFIG must be mariadb, mysql, postgresql or sqlite"
+}
+
+dataset_of() { echo "$ENVIRONMENTS/$1"; }
+unit_of() { echo "preview-$ENGINE@$1.service"; }
+
+socket_of() {
+    if [[ $ENGINE == postgresql ]]; then
+        echo "$RUN_ROOT/$1"
+    else
+        echo "$RUN_ROOT/$1/mysqld.sock"
+    fi
+}
+
+system_database() {
+    if [[ $ENGINE == postgresql ]]; then
+        echo postgres
+    else
+        echo mysql
+    fi
+}
+
+exists() { zfs list -H -o name "$1" >/dev/null 2>&1; }
+
+newest_golden() {
+    zfs list -H -t snapshot -o name -s creation -d 1 "$GOLDEN" | tail -n 1
+}
+
+lock() {
+    mkdir -p /run/lock
+    exec 9>"/run/lock/preview-environments-$1.lock"
+    flock -w 600 9 || fail "another change to $1 is still running"
+}
+
+clone() {
+    local snapshot
+    local -a options=(-o mountpoint="$DATA_ROOT/$1")
+    snapshot=$(newest_golden)
+    [[ -n $snapshot ]] || fail "$GOLDEN has no snapshot yet; load a cleaned copy and snapshot it first"
+
+    if [[ $ENGINE == sqlite ]]; then
+        options+=(-o acltype=posixacl -o xattr=sa)
+    fi
+    zfs clone "${options[@]}" "$snapshot" "$(dataset_of "$1")"
+}
+
+query() {
+    local name=$1 database=$2 statement=$3 socket
+    socket=$(socket_of "$name")
+
+    case $ENGINE in
+        mariadb)
+            mariadb --no-defaults --socket="$socket" --user=root --batch --skip-column-names \
+                --execute="$statement" "$database"
+            ;;
+        mysql)
+            mysql --no-defaults --socket="$socket" --user=root --batch --skip-column-names \
+                --execute="$statement" "$database"
+            ;;
+        postgresql)
+            runuser -u postgres -- psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --no-align --tuples-only \
+                --host="$socket" --port=5432 --dbname="$database" --command="$statement"
+            ;;
+        sqlite)
+            sqlite3 -batch -bail -noheader -readonly "$DATA_ROOT/$name/$database.sqlite" "$statement"
+            ;;
+    esac
+}
+
+wait_for() {
+    local attempt
+    for attempt in $(seq 1 300); do
+        if query "$1" "$(system_database)" 'SELECT 1' >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+
+    fail "the database for $1 didn't start after $attempt seconds; see journalctl -u $(unit_of "$1")"
+}
+
+secure() {
+    local anonymous
+
+    case $ENGINE in
+        mariadb)
+            anonymous=$(query "$1" mysql \
+                "SELECT GROUP_CONCAT(CONCAT(QUOTE(User), '@', QUOTE(Host))) FROM mysql.user WHERE User = ''")
+            if [[ -n $anonymous && $anonymous != NULL ]]; then
+                query "$1" mysql "DROP USER $anonymous"
+            fi
+            ;;
+        mysql)
+            query "$1" mysql "ALTER USER 'root'@'localhost' IDENTIFIED WITH auth_socket"
+            ;;
+        postgresql) ;;
+    esac
+}
+
+start() {
+    [[ $ENGINE != sqlite ]] || return 0
+
+    if [[ $1 == _golden ]]; then
+        systemctl start --quiet "$(unit_of "$1")"
+    else
+        systemctl enable --now --quiet "$(unit_of "$1")"
+    fi
+    wait_for "$1"
+    secure "$1"
+}
+
+stop() {
+    if [[ $ENGINE == sqlite ]]; then
+        release "$1"
+    else
+        systemctl stop "$(unit_of "$1")" 2>/dev/null || true
+    fi
+}
+
+release() {
+    local folder=$DATA_ROOT/$1 signal
+    local -a files=()
+    [[ -d $folder ]] || return 0
+    mapfile -d '' files < <(find "$folder" -mindepth 1 -maxdepth 1 -type f -name '*.sqlite*' -print0)
+    [[ ${#files[@]} -gt 0 ]] || return 0
+
+    for signal in TERM TERM TERM TERM TERM KILL; do
+        if ! fuser -s "${files[@]}" 2>/dev/null; then
+            return 0
+        fi
+        fuser -s -k "-$signal" "${files[@]}" 2>/dev/null || true
+        sleep 2
+    done
+
+    if fuser -s "${files[@]}" 2>/dev/null; then
+        fail "something is still using the database for $1"
+    fi
+}
+
+share() {
+    local folder=$DATA_ROOT/$1 user
+    shift
+
+    chown -R root:root "$folder"
+    chmod 0700 "$folder"
+    setfacl -b -k "$folder"
+    find "$folder" -mindepth 1 -maxdepth 1 -type f -exec chmod 0600 {} + -exec setfacl -b {} +
+
+    for user in "$@"; do
+        setfacl -m "u:$user:rwx,d:u:$user:rw" "$folder"
+        find "$folder" -mindepth 1 -maxdepth 1 -type f -exec setfacl -m "u:$user:rw" {} +
+    done
+}
+
+caller_user() {
+    local user=${SUDO_USER:-}
+    valid_user "$user" && [[ $user != root ]] || fail "run this through sudo as the app's own user"
+    echo "$user"
+}
+
+has_database() {
+    case $ENGINE in
+        postgresql) [[ -n $(query "$1" postgres "SELECT 1 FROM pg_database WHERE datname = '$2'") ]] ;;
+        sqlite) [[ -f $DATA_ROOT/$1/$2.sqlite ]] ;;
+        *) [[ -n $(query "$1" mysql "SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '$2'") ]] ;;
+    esac
+}
+
+has_role() {
+    [[ -n $(query "$1" postgres "SELECT 1 FROM pg_roles WHERE rolname = '$2'") ]]
+}
+
+grant() {
+    local environment=$1 database=$2 user
+    shift 2
+
+    has_database "$environment" "$database" || fail "the golden copy has no database called $database"
+
+    if [[ $ENGINE == sqlite ]]; then
+        share "$environment" "$@"
+        return
+    fi
+
+    for user in "$@"; do
+        case $ENGINE in
+            mariadb)
+                query "$environment" mysql "CREATE USER IF NOT EXISTS '$user'@'localhost' IDENTIFIED VIA unix_socket;
+                    GRANT ALL PRIVILEGES ON \`$database\`.* TO '$user'@'localhost'"
+                ;;
+            mysql)
+                query "$environment" mysql "CREATE USER IF NOT EXISTS '$user'@'localhost' IDENTIFIED WITH auth_socket;
+                    GRANT ALL PRIVILEGES ON \`$database\`.* TO '$user'@'localhost'"
+                ;;
+            postgresql)
+                has_role "$environment" "$user" || query "$environment" postgres "CREATE ROLE \"$user\" LOGIN"
+                query "$environment" postgres "GRANT $OWNER TO \"$user\""
+                query "$environment" postgres "ALTER ROLE \"$user\" SET role = '$OWNER'"
+                ;;
+        esac >/dev/null
+    done
+}
+
+count_tables() {
+    case $ENGINE in
+        postgresql)
+            query _golden "$1" "SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                AND n.nspname NOT LIKE 'pg\_%'"
+            ;;
+        sqlite)
+            if has_database _golden "$1"; then
+                query _golden "$1" "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'"
+            else
+                echo 0
+            fi
+            ;;
+        *)
+            query _golden mysql "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '$1'"
+            ;;
+    esac
+}
+
+check() {
+    [[ $1 == "$ENGINE" ]] || fail "the app's config says the engine is $1, but $CONFIG says ENGINE=$ENGINE"
+    command -v zfs >/dev/null || fail "zfs isn't installed"
+
+    case $ENGINE in
+        mariadb) { command -v mariadbd && command -v mariadb; } >/dev/null || fail "MariaDB isn't installed" ;;
+        mysql) { command -v mysqld && command -v mysql; } >/dev/null || fail "MySQL isn't installed" ;;
+        postgresql) command -v psql >/dev/null || fail "PostgreSQL isn't installed" ;;
+        sqlite)
+            command -v sqlite3 >/dev/null || fail "SQLite's command line tool, sqlite3, isn't installed"
+            { command -v setfacl && command -v fuser; } >/dev/null || fail "setfacl and fuser are needed; install acl and psmisc"
+            ;;
+    esac
+
+    exists "$GOLDEN" || fail "the dataset $GOLDEN doesn't exist"
+    exists "$ENVIRONMENTS" || fail "the dataset $ENVIRONMENTS doesn't exist"
+
+    if [[ $ENGINE != sqlite ]]; then
+        systemctl cat "preview-$ENGINE@.service" >/dev/null 2>&1 || fail "preview-$ENGINE@.service isn't installed"
+    fi
+
+    local snapshot
+    snapshot=$(newest_golden)
+    [[ -n $snapshot ]] || fail "$GOLDEN has no snapshot yet"
+
+    echo "newest golden copy: $snapshot"
+}
+
+create() {
+    local environment=$1 database=$2
+    shift 2
+    lock "$environment"
+
+    exists "$(dataset_of "$environment")" || clone "$environment"
+    start "$environment"
+    grant "$environment" "$database" "$@"
+}
+
+reset() {
+    local environment=$1 database=$2
+    shift 2
+    lock "$environment"
+
+    stop "$environment"
+    if exists "$(dataset_of "$environment")"; then
+        zfs destroy -r "$(dataset_of "$environment")"
+    fi
+    clone "$environment"
+    start "$environment"
+    grant "$environment" "$database" "$@"
+}
+
+save() {
+    local snapshot
+    snapshot="$(dataset_of "$1")@$2"
+    lock "$1"
+
+    exists "$(dataset_of "$1")" || fail "$1 has no database"
+    exists "$snapshot" || zfs snapshot "$snapshot"
+}
+
+restore() {
+    local snapshot
+    snapshot="$(dataset_of "$1")@$2"
+    lock "$1"
+
+    exists "$snapshot" || fail "$1 has no save point called $2"
+    stop "$1"
+    zfs rollback -r "$snapshot"
+    rm -f "${DATA_ROOT:?}/$1/postmaster.pid"
+    start "$1"
+}
+
+forget() {
+    local snapshot
+    snapshot="$(dataset_of "$1")@$2"
+    lock "$1"
+
+    if exists "$snapshot"; then
+        zfs destroy "$snapshot"
+    fi
+}
+
+destroy() {
+    lock "$1"
+
+    if [[ $ENGINE == sqlite ]]; then
+        release "$1"
+    else
+        systemctl disable --now --quiet "$(unit_of "$1")" 2>/dev/null || true
+    fi
+    if exists "$(dataset_of "$1")"; then
+        zfs destroy -r "$(dataset_of "$1")"
+    fi
+    rmdir "${DATA_ROOT:?}/$1" 2>/dev/null || true
+}
+
+prune() {
+    local newest snapshot clones
+    newest=$(newest_golden)
+
+    while read -r snapshot; do
+        [[ -n $snapshot && $snapshot != "$newest" ]] || continue
+
+        clones=$(zfs get -H -o value clones "$snapshot")
+        if [[ -z $clones || $clones == "-" ]]; then
+            zfs destroy "$snapshot"
+            echo "$snapshot"
+        fi
+    done < <(zfs list -H -t snapshot -o name -s creation -d 1 "$GOLDEN")
+}
+
+golden_open() {
+    local database=$1 caller
+    caller=$(caller_user)
+    lock _golden
+
+    exists "$GOLDEN" || fail "the dataset $GOLDEN doesn't exist"
+    start _golden
+
+    case $ENGINE in
+        mariadb)
+            query _golden mysql "CREATE OR REPLACE USER '$caller'@'localhost' IDENTIFIED VIA unix_socket;
+                GRANT ALL PRIVILEGES ON *.* TO '$caller'@'localhost';
+                DROP DATABASE IF EXISTS \`$database\`;
+                CREATE DATABASE \`$database\`"
+            ;;
+        mysql)
+            query _golden mysql "DROP USER IF EXISTS '$caller'@'localhost';
+                CREATE USER '$caller'@'localhost' IDENTIFIED WITH auth_socket;
+                GRANT ALL PRIVILEGES ON *.* TO '$caller'@'localhost';
+                DROP DATABASE IF EXISTS \`$database\`;
+                CREATE DATABASE \`$database\`"
+            ;;
+        postgresql)
+            query _golden postgres "DROP DATABASE IF EXISTS \"$database\" WITH (FORCE)"
+            query _golden postgres "DROP ROLE IF EXISTS \"$caller\""
+            has_role _golden "$OWNER" || query _golden postgres "CREATE ROLE $OWNER NOLOGIN"
+            query _golden postgres "CREATE ROLE \"$caller\" LOGIN SUPERUSER"
+            query _golden postgres "CREATE DATABASE \"$database\" OWNER $OWNER"
+            ;;
+        sqlite)
+            release _golden
+            rm -f -- "$DATA_ROOT/_golden/$database.sqlite" "$DATA_ROOT/_golden/$database.sqlite-journal" \
+                "$DATA_ROOT/_golden/$database.sqlite-wal" "$DATA_ROOT/_golden/$database.sqlite-shm"
+            chown "$caller:$(id -gn "$caller")" "$DATA_ROOT/_golden"
+            chmod 0700 "$DATA_ROOT/_golden"
+            ;;
+    esac >/dev/null
+}
+
+golden_close() {
+    local database=$1 caller tables snapshot
+    caller=$(caller_user)
+    lock _golden
+
+    tables=$(count_tables "$database")
+    [[ $tables -gt 0 ]] || fail "the golden copy's $database database is empty, so it wasn't saved"
+
+    case $ENGINE in
+        mariadb | mysql)
+            query _golden mysql "DROP USER IF EXISTS '$caller'@'localhost'"
+            ;;
+        postgresql)
+            query _golden "$database" "REASSIGN OWNED BY \"$caller\" TO $OWNER"
+            query _golden "$database" "DROP OWNED BY \"$caller\""
+            query _golden postgres "DROP ROLE \"$caller\""
+            ;;
+    esac >/dev/null
+    stop _golden
+
+    if [[ $ENGINE == sqlite ]]; then
+        chown -R root:root "$DATA_ROOT/_golden"
+        chmod 0700 "$DATA_ROOT/_golden"
+        find "$DATA_ROOT/_golden" -mindepth 1 -maxdepth 1 -type f -exec chmod 0600 {} +
+    fi
+
+    snapshot="$GOLDEN@$(date -u +%Y%m%d-%H%M%S)"
+    zfs snapshot "$snapshot"
+    echo "$snapshot"
+}
+
+golden_abort() {
+    local newest
+    lock _golden
+
+    stop _golden
+    newest=$(newest_golden)
+    if [[ -n $newest ]]; then
+        zfs rollback "$newest"
+        rm -f "${DATA_ROOT:?}/_golden/postmaster.pid"
+    fi
+}
+
+[[ $EUID -eq 0 ]] || fail "run this as root, through sudo"
+[[ $# -ge 1 ]] || usage
+
+action=$1
+shift
+
+case $action in
+    check)
+        [[ $# -eq 1 ]] || usage
+        valid_engine "$1" || fail "$1 isn't mariadb, mysql or postgresql"
+        ;;
+    prune | golden-abort)
+        [[ $# -eq 0 ]] || usage
+        ;;
+    golden-open | golden-close)
+        [[ $# -eq 1 ]] || usage
+        valid_database "$1" || fail "$1 isn't a valid database name"
+        ;;
+    create | reset)
+        [[ $# -ge 3 ]] || usage
+        valid_environment "$1" || fail "$1 isn't a valid environment name"
+        valid_database "$2" || fail "$2 isn't a valid database name"
+        for user in "${@:3}"; do
+            valid_user "$user" || fail "$user isn't a valid user name"
+        done
+        ;;
+    save | restore | forget)
+        [[ $# -eq 2 ]] || usage
+        valid_environment "$1" || fail "$1 isn't a valid environment name"
+        valid_point "$2" || fail "$2 isn't a valid save point name"
+        ;;
+    destroy)
+        [[ $# -eq 1 ]] || usage
+        valid_environment "$1" || fail "$1 isn't a valid environment name"
+        ;;
+    *)
+        usage
+        ;;
+esac
+
+read_config
+"${action//-/_}" "$@"

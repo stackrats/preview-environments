@@ -1,0 +1,25 @@
+[Unit]
+Description=PostgreSQL for preview environment %i
+After=network.target zfs-mount.service
+RequiresMountsFor=/var/lib/preview-environments/%i
+
+[Service]
+Type=simple
+User=postgres
+Group=postgres
+RuntimeDirectory=preview-environments/%i
+RuntimeDirectoryMode=0755
+# Change 17 to the PostgreSQL version installed on the server.
+ExecStart=/usr/lib/postgresql/17/bin/postgres -D /var/lib/preview-environments/%i -c config_file=/etc/preview-environments/postgresql.conf -c unix_socket_directories=/run/preview-environments/%i
+KillMode=mixed
+KillSignal=SIGINT
+TimeoutStartSec=300
+TimeoutStopSec=300
+Restart=on-abnormal
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

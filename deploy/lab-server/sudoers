@@ -1,0 +1,6 @@
+# Lets the preview environments app manage its database copies and nothing else.
+# Replace `preview` with the Linux user the app runs as, then install with:
+#   sudo visudo -cf sudoers && sudo install -m 0440 sudoers /etc/sudoers.d/preview-environments
+# On a separate cleaning server, keep only the second line, with the SSH user's name.
+preview ALL=(root) NOPASSWD: /usr/local/sbin/preview-environments-zfs
+preview ALL=(root) NOPASSWD: /usr/local/sbin/preview-environments-cleaning

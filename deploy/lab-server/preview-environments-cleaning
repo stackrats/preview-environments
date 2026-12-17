@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+#
+# Runs the cleaning room: a private, throwaway database server where a
+# production backup is cleaned before any of it reaches the golden copy. It
+# listens only on a socket in a folder that just the calling user's group can
+# open, and only the calling user has an account in it. Runs as root through
+# sudo, so every argument is checked. Works with MariaDB, MySQL, PostgreSQL or
+# SQLite; for SQLite the room is a folder only the calling user can open.
+#
+#   check <engine>
+#   open  <engine> <database>
+#   close
+
+set -euo pipefail
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+cd /
+
+readonly DATA=/var/lib/preview-environments-cleaning
+readonly RUN=/run/preview-environments-cleaning
+readonly SETTINGS=/etc/preview-environments
+readonly ENGINES="mariadb mysql postgresql"
+
+fail() {
+    echo "$*" >&2
+    exit 1
+}
+
+usage() {
+    fail "usage: $(basename "$0") check <engine> | open <engine> <database> | close"
+}
+
+valid_engine() { [[ $1 =~ ^(mariadb|mysql|postgresql|sqlite)$ ]]; }
+valid_database() { [[ $1 =~ ^[A-Za-z0-9_]{1,63}$ ]]; }
+valid_user() { [[ $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; }
+
+unit_of() { echo "preview-cleaning-$1.service"; }
+
+socket_of() {
+    case $1 in
+        postgresql) echo "$RUN" ;;
+        sqlite) echo "$DATA" ;;
+        *) echo "$RUN/mysqld.sock" ;;
+    esac
+}
+
+server_user_of() {
+    if [[ $1 == postgresql ]]; then
+        echo postgres
+    else
+        echo mysql
+    fi
+}
+
+system_database_of() {
+    if [[ $1 == postgresql ]]; then
+        echo postgres
+    else
+        echo mysql
+    fi
+}
+
+settings_of() {
+    case $1 in
+        mariadb) echo "$SETTINGS/mariadb.cnf" ;;
+        mysql) echo "$SETTINGS/mysql.cnf" ;;
+        postgresql) echo "$SETTINGS/postgresql.conf" ;;
+    esac
+}
+
+caller_user() {
+    local user=${SUDO_USER:-}
+    valid_user "$user" && [[ $user != root ]] || fail "run this through sudo as the app's own user"
+    echo "$user"
+}
+
+lock() {
+    mkdir -p /run/lock
+    exec 9>/run/lock/preview-environments-cleaning.lock
+    flock -w 600 9 || fail "the cleaning room is busy"
+}
+
+query() {
+    local engine=$1 database=$2 statement=$3
+
+    case $engine in
+        mariadb)
+            mariadb --no-defaults --socket="$RUN/mysqld.sock" --user=root --batch --skip-column-names \
+                --execute="$statement" "$database"
+            ;;
+        mysql)
+            mysql --no-defaults --socket="$RUN/mysqld.sock" --user=root --batch --skip-column-names \
+                --execute="$statement" "$database"
+            ;;
+        postgresql)
+            runuser -u postgres -- psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --no-align --tuples-only \
+                --host="$RUN" --port=5432 --dbname="$database" --command="$statement"
+            ;;
+    esac
+}
+
+postgres_bin() {
+    local program
+    program=$(systemctl show --property=ExecStart --value "$(unit_of postgresql)" |
+        sed -n 's/.*path=\([^ ;]*\).*/\1/p')
+    [[ -n $program && -x $program ]] || fail "$(unit_of postgresql) doesn't start an installed postgres program"
+    dirname "$program"
+}
+
+shut() {
+    local engine
+    for engine in $ENGINES; do
+        systemctl stop "$(unit_of "$engine")" 2>/dev/null || true
+    done
+
+    if [[ -d $DATA ]]; then
+        find "$DATA" -xdev -mindepth 1 -delete
+    fi
+    rm -rf "${RUN:?}"
+}
+
+initialize() {
+    case $1 in
+        mariadb)
+            mariadb-install-db --defaults-file="$(settings_of mariadb)" --user=mysql --datadir="$DATA" \
+                --auth-root-authentication-method=socket >/dev/null
+            ;;
+        mysql)
+            mysqld --defaults-file="$(settings_of mysql)" --initialize-insecure --user=mysql --datadir="$DATA"
+            ;;
+        postgresql)
+            runuser -u postgres -- "$(postgres_bin)/initdb" --pgdata="$DATA" --encoding=UTF8 --locale=C.UTF-8 \
+                --auth-local=peer --auth-host=reject >/dev/null
+            ;;
+    esac
+}
+
+welcome() {
+    local engine=$1 caller=$2 database=$3 anonymous
+
+    case $engine in
+        mariadb)
+            anonymous=$(query mariadb mysql \
+                "SELECT GROUP_CONCAT(CONCAT(QUOTE(User), '@', QUOTE(Host))) FROM mysql.user WHERE User = ''")
+            if [[ -n $anonymous && $anonymous != NULL ]]; then
+                query mariadb mysql "DROP USER $anonymous"
+            fi
+
+            query mariadb mysql "CREATE USER '$caller'@'localhost' IDENTIFIED VIA unix_socket;
+                GRANT ALL PRIVILEGES ON *.* TO '$caller'@'localhost';
+                DROP DATABASE IF EXISTS test;
+                CREATE DATABASE \`$database\`"
+            ;;
+        mysql)
+            query mysql mysql "ALTER USER 'root'@'localhost' IDENTIFIED WITH auth_socket;
+                CREATE USER '$caller'@'localhost' IDENTIFIED WITH auth_socket;
+                GRANT ALL PRIVILEGES ON *.* TO '$caller'@'localhost';
+                CREATE DATABASE \`$database\`"
+            ;;
+        postgresql)
+            query postgresql postgres "CREATE ROLE \"$caller\" LOGIN SUPERUSER"
+            query postgresql postgres "CREATE DATABASE \"$database\" OWNER \"$caller\""
+            ;;
+    esac >/dev/null
+}
+
+check() {
+    local engine=$1
+
+    case $engine in
+        mariadb)
+            { command -v mariadbd && command -v mariadb-install-db; } >/dev/null ||
+                fail "MariaDB's server isn't installed"
+            ;;
+        mysql)
+            command -v mysqld >/dev/null || fail "MySQL's server isn't installed"
+            ;;
+        postgresql)
+            command -v psql >/dev/null || fail "PostgreSQL isn't installed"
+            postgres_bin >/dev/null
+            ;;
+        sqlite)
+            command -v sqlite3 >/dev/null || fail "SQLite's command line tool, sqlite3, isn't installed"
+            ;;
+    esac
+
+    if [[ $engine != sqlite ]]; then
+        [[ -f $(settings_of "$engine") ]] || fail "$(settings_of "$engine") is missing"
+        systemctl cat "$(unit_of "$engine")" >/dev/null 2>&1 || fail "$(unit_of "$engine") isn't installed"
+    fi
+    caller_user >/dev/null
+
+    echo "the cleaning room is ready"
+}
+
+open() {
+    local engine=$1 database=$2 caller group server_user attempt
+    caller=$(caller_user)
+    group=$(id -gn "$caller")
+    lock
+
+    shut
+    if [[ $engine == sqlite ]]; then
+        install -d -o "$caller" -g "$group" -m 0700 "$DATA"
+        socket_of sqlite
+        return
+    fi
+
+    server_user=$(server_user_of "$engine")
+    install -d -o "$server_user" -g "$server_user" -m 0700 "$DATA"
+    initialize "$engine"
+    install -d -o "$server_user" -g "$group" -m 0750 "$RUN"
+    systemctl start "$(unit_of "$engine")"
+
+    for attempt in $(seq 1 300); do
+        if query "$engine" "$(system_database_of "$engine")" 'SELECT 1' >/dev/null 2>&1; then
+            break
+        fi
+        [[ $attempt -lt 300 ]] || fail "the cleaning room didn't start; see journalctl -u $(unit_of "$engine")"
+        sleep 1
+    done
+
+    welcome "$engine" "$caller" "$database"
+    socket_of "$engine"
+}
+
+close() {
+    lock
+    shut
+}
+
+[[ $EUID -eq 0 ]] || fail "run this as root, through sudo"
+[[ $# -ge 1 ]] || usage
+
+action=$1
+shift
+
+case $action in
+    check)
+        [[ $# -eq 1 ]] || usage
+        valid_engine "$1" || fail "$1 isn't mariadb, mysql, postgresql or sqlite"
+        ;;
+    open)
+        [[ $# -eq 2 ]] || usage
+        valid_engine "$1" || fail "$1 isn't mariadb, mysql, postgresql or sqlite"
+        valid_database "$2" || fail "$2 isn't a valid database name"
+        ;;
+    close)
+        [[ $# -eq 0 ]] || usage
+        ;;
+    *)
+        usage
+        ;;
+esac
+
+"$action" "$@"

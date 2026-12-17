@@ -1,0 +1,14 @@
+# Shared settings for every MySQL copy: the preview environments, the golden
+# copy and the cleaning room. Each one is small and only reachable through its
+# own socket.
+
+[mysqld]
+skip-networking
+skip-name-resolve
+skip-log-bin
+mysqlx = OFF
+plugin-load-add = auth_socket.so
+max_connections = 50
+max_allowed_packet = 1G
+innodb_buffer_pool_size = 256M
+performance_schema = OFF

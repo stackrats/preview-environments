@@ -1,0 +1,14 @@
+# Shared settings for every MariaDB copy: the preview environments, the golden
+# copy and the cleaning room. Each one is small and only reachable through its
+# own socket.
+
+[mariadbd]
+skip-networking
+skip-name-resolve
+character-set-server = utf8mb4
+collation-server = utf8mb4_unicode_ci
+max_connections = 50
+max_allowed_packet = 1G
+innodb_buffer_pool_size = 256M
+innodb_log_file_size = 64M
+performance_schema = OFF
