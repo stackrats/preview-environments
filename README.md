@@ -123,7 +123,9 @@ mkdir -p bin && cp $CARGO_TARGET_DIR/release/preview-environments bin/
 npm ci
 npm run build
 
-./bin/preview-environments preview:check --offline
+if [ -f "$FORGE_SITE_ROOT/preview-environments.toml" ]; then
+    ./bin/preview-environments preview:check --offline
+fi
 ./bin/preview-environments migrate --force
 
 $ACTIVATE_RELEASE()
@@ -131,7 +133,7 @@ $ACTIVATE_RELEASE()
 pkill -TERM -f "$FORGE_SITE_ROOT/current/bin/preview-environments" || true
 ```
 
-`preview:check --offline` stops the deploy if the config file has problems. The last line restarts the app and its queue worker on the new build. It uses `-f` because Linux shortens process names to 15 characters.
+Once the config file is in place, `preview:check --offline` stops the deploy if it has problems. Until then the app deploys anyway, so you can sign in and see what's missing. The last line restarts the app and its queue worker on the new build. It uses `-f` because Linux shortens process names to 15 characters.
 
 ### Nginx
 

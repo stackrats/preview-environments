@@ -98,3 +98,24 @@ async fn the_check_command_fails_on_broken_settings(app: Application) {
         .assert_error_output_contains("The config file has problems")
         .assert_output_contains("`default_server` is `missing`");
 }
+
+#[laravel::test(app = with_broken_settings)]
+async fn new_environments_wait_until_the_settings_are_fixed(app: Application) -> laravel::Result<()> {
+    let user = app::models::User::factory().create().login("octocat").await?;
+
+    app.get("/environments/create")
+        .acting_as(&user)
+        .await
+        .assert_redirect_to("/")
+        .assert_session_has("status", "The settings need fixing before environments can be created.");
+
+    app.post("/environments")
+        .acting_as(&user)
+        .json(json!({ "name": "demo" }))
+        .await
+        .assert_redirect_to("/");
+
+    assert!(app::models::Environment::query().first().await?.is_none());
+
+    Ok(())
+}

@@ -32,7 +32,8 @@ usePoll(5000, { only: ['environments', 'deleted'] });
                     Each environment is a full copy of the app with its own sites, branches and database.
                 </p>
             </div>
-            <Button as-child>
+            <Button v-if="problems.length" disabled><Plus class="size-4" /> New environment</Button>
+            <Button v-else as-child>
                 <Link href="/environments/create"><Plus class="size-4" /> New environment</Link>
             </Button>
         </div>

@@ -318,6 +318,9 @@ impl FakeLab {
             }
             ("POST", ["servers", "100", "sites"]) => {
                 let body = request.data();
+                if body["allow_wildcard_subdomains"].is_null() {
+                    return missing_field("allow_wildcard_subdomains", "allow wildcard subdomains");
+                }
                 state.next_id += 1;
                 let id = state.next_id.to_string();
                 let site = FakeSite {
@@ -365,6 +368,9 @@ impl FakeLab {
                 ok(json!({ "data": [{ "id": format!("d{id}"), "attributes": { "name": name } }] }))
             }
             ("POST", ["servers", "100", "sites", id, "domains", _, "certificates"]) => {
+                if request.data()["letsencrypt"]["key_type"].is_null() {
+                    return missing_field("letsencrypt.key_type", "letsencrypt.key type");
+                }
                 let name = state.sites.get(*id).map(|site| site.name.clone()).unwrap_or_default();
                 state.certificates.push(name);
 
@@ -527,6 +533,14 @@ impl FakeLab {
 
 fn ok(body: Value) -> FakeResponse {
     client::response().json(body)
+}
+
+fn missing_field(field: &str, label: &str) -> FakeResponse {
+    let message = format!("The {label} field is required.");
+
+    client::response()
+        .status(422)
+        .json(json!({ "message": message, "errors": { field: [message] } }))
 }
 
 fn site_json(site: &FakeSite) -> Value {

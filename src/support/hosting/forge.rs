@@ -363,6 +363,7 @@ impl Hosting for Forge {
             "name": new_site.domain,
             "domain_mode": self.domain_mode,
             "www_redirect_type": "none",
+            "allow_wildcard_subdomains": false,
             "source_control_provider": new_site.source_control,
             "repository": new_site.repository,
             "branch": new_site.branch,
@@ -467,7 +468,7 @@ impl Hosting for Forge {
             .url_parameters(self.parameters(&[("site", site_id), ("domain", &domain.id)]))
             .json(json!({
                 "type": "letsencrypt",
-                "letsencrypt": { "verification_method": "http-01" },
+                "letsencrypt": { "verification_method": "http-01", "key_type": "ecdsa" },
             }))
             .await?;
 

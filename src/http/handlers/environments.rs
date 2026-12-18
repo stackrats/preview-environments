@@ -105,8 +105,10 @@ pub async fn index() -> laravel::Result<Page> {
     ))
 }
 
-pub async fn create() -> laravel::Result<Page> {
-    let preview = preview::preview()?;
+pub async fn create() -> laravel::Result<Response> {
+    let Ok(preview) = preview::preview() else {
+        return Ok(settings_need_fixing().into_response());
+    };
     let mut servers = Vec::new();
 
     for server in &preview.servers {
@@ -143,13 +145,18 @@ pub async fn create() -> laravel::Result<Page> {
             default_server => preview.default_server.clone(),
             branch => preview.branch.clone(),
         },
-    ))
+    )
+    .into_response())
 }
 
 pub async fn store(
     Authenticated(user): Authenticated<User>,
     Valid(form): Valid<StoreEnvironment>,
 ) -> laravel::Result<Redirect> {
+    if preview::preview().is_err() {
+        return Ok(settings_need_fixing());
+    }
+
     let from = form
         .from
         .unwrap_or_default()
@@ -323,6 +330,10 @@ fn state(status: Status) -> &'static str {
         Status::Cancelled => "stopped",
         _ => "working",
     }
+}
+
+fn settings_need_fixing() -> Redirect {
+    redirect!(index).with("status", "The settings need fixing before environments can be created.")
 }
 
 pub fn problems() -> Vec<String> {
