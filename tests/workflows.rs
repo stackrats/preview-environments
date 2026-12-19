@@ -127,6 +127,28 @@ async fn each_site_gets_its_own_settings(app: Application) {
 }
 
 #[laravel::test]
+async fn sites_are_made_like_their_template(app: Application) {
+    let (_http, lab) = support::fake_lab();
+    let _processes = process::fake().with(support::ZFS_HELPER, "").prevent_stray_processes();
+
+    set_up(&app, &lab).await;
+
+    let api = lab.site_named("api-demo.example.dev").expect("the api site exists");
+    assert_eq!(api.site_type, "laravel");
+    assert_eq!(api.php_version, "php85");
+    assert_eq!(api.root_directory, "/");
+    assert_eq!(api.web_directory, "/public");
+    assert!(api.zero_downtime);
+
+    let suite = lab.site_named("suite-demo.example.dev").expect("the suite site exists");
+    assert_eq!(suite.site_type, "other");
+    assert_eq!(suite.php_version, "php84");
+    assert_eq!(suite.root_directory, "/");
+    assert_eq!(suite.web_directory, "/dist");
+    assert!(!suite.zero_downtime);
+}
+
+#[laravel::test]
 async fn template_sites_are_never_changed(app: Application) {
     let (_http, lab) = support::fake_lab();
     let _processes = process::fake().with(support::ZFS_HELPER, "").prevent_stray_processes();
@@ -244,7 +266,7 @@ async fn deleting_refuses_to_touch_a_site_that_is_not_ours(app: Application) -> 
     let environment = support::planned_environment("demo", EnvironmentStatus::Deleting).await;
 
     lab.add_site("300", "api-demo.example.dev", "forge", "deployed", "laravel");
-    lab.add_site("12", "suite-demo.example.dev", "forge", "deployed", "html");
+    lab.add_site("12", "suite-demo.example.dev", "forge", "deployed", "other");
 
     app.workflow(DeleteEnvironment {
         environment_id: environment.id,
@@ -365,7 +387,7 @@ async fn with_own_user(lab: &support::FakeLab) -> Environment {
     let environment = support::planned_environment("demo", EnvironmentStatus::Deleting).await;
 
     lab.add_site("300", "api-demo.example.dev", "api-demo", "deployed", "laravel");
-    lab.add_site("301", "suite-demo.example.dev", "forge", "deployed", "html");
+    lab.add_site("301", "suite-demo.example.dev", "forge", "deployed", "other");
 
     change_site(&environment, "api", |site| {
         site.isolated = true;

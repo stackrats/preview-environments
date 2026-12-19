@@ -69,7 +69,11 @@ pub struct FakeSite {
     pub name: String,
     pub user: String,
     pub status: String,
-    pub app_type: String,
+    pub site_type: String,
+    pub php_version: String,
+    pub root_directory: String,
+    pub web_directory: String,
+    pub zero_downtime: bool,
     polls_until_installed: u32,
 }
 
@@ -117,10 +121,14 @@ pub fn fake_lab() -> (HttpFake, FakeLab) {
     };
 
     lab.add_site("11", "api.example.dev", "forge", "deployed", "laravel");
-    lab.add_site("12", "suite.example.dev", "forge", "deployed", "html");
+    lab.add_site("12", "suite.example.dev", "forge", "deployed", "other");
 
     {
         let mut state = lab.state.lock().unwrap();
+        let suite = state.sites.get_mut("12").unwrap();
+        suite.php_version = "php84".into();
+        suite.web_directory = "/dist".into();
+        suite.zero_downtime = false;
         state.integrations.insert("11".into(), (true, true));
         state.envs.insert("11".into(), API_TEMPLATE_ENV.into());
         state.envs.insert("12".into(), SUITE_TEMPLATE_ENV.into());
@@ -139,7 +147,7 @@ pub fn fake_lab() -> (HttpFake, FakeLab) {
 }
 
 impl FakeLab {
-    pub fn add_site(&self, id: &str, name: &str, user: &str, status: &str, app_type: &str) {
+    pub fn add_site(&self, id: &str, name: &str, user: &str, status: &str, site_type: &str) {
         self.state.lock().unwrap().sites.insert(
             id.into(),
             FakeSite {
@@ -147,7 +155,11 @@ impl FakeLab {
                 name: name.into(),
                 user: user.into(),
                 status: status.into(),
-                app_type: app_type.into(),
+                site_type: site_type.into(),
+                php_version: "php85".into(),
+                root_directory: "/".into(),
+                web_directory: "/public".into(),
+                zero_downtime: true,
                 polls_until_installed: 0,
             },
         );
@@ -321,6 +333,14 @@ impl FakeLab {
                 if body["allow_wildcard_subdomains"].is_null() {
                     return missing_field("allow_wildcard_subdomains", "allow wildcard subdomains");
                 }
+                let site_type = body["type"].as_str().unwrap_or_default();
+                if !SITE_TYPES.contains(&site_type) {
+                    return invalid_field("type", "type");
+                }
+                let php_version = body["php_version"].as_str().unwrap_or("php85");
+                if !PHP_VERSIONS.contains(&php_version) {
+                    return invalid_field("php_version", "php version");
+                }
                 state.next_id += 1;
                 let id = state.next_id.to_string();
                 let site = FakeSite {
@@ -328,7 +348,11 @@ impl FakeLab {
                     name: body["name"].as_str().unwrap_or_default().to_owned(),
                     user: body["isolated_user"].as_str().unwrap_or("forge").to_owned(),
                     status: "installing".into(),
-                    app_type: body["type"].as_str().unwrap_or("php").to_owned(),
+                    site_type: site_type.to_owned(),
+                    php_version: php_version.to_owned(),
+                    root_directory: body["root_directory"].as_str().unwrap_or("/").to_owned(),
+                    web_directory: body["web_directory"].as_str().unwrap_or("/public").to_owned(),
+                    zero_downtime: body["zero_downtime_deployments"].as_bool().unwrap_or(false),
                     polls_until_installed: state.install_polls,
                 };
                 let response = json!({ "data": site_json(&site) });
@@ -543,7 +567,39 @@ fn missing_field(field: &str, label: &str) -> FakeResponse {
         .json(json!({ "message": message, "errors": { field: [message] } }))
 }
 
+fn invalid_field(field: &str, label: &str) -> FakeResponse {
+    let message = format!("The selected {label} is invalid.");
+
+    client::response()
+        .status(422)
+        .json(json!({ "message": message, "errors": { field: [message] } }))
+}
+
+const SITE_TYPES: [&str; 11] = [
+    "laravel",
+    "symfony",
+    "statamic",
+    "wordpress",
+    "phpmyadmin",
+    "php",
+    "nextjs",
+    "nuxtjs",
+    "static-html",
+    "other",
+    "custom",
+];
+
+const PHP_VERSIONS: [&str; 7] = ["php80", "php81", "php82", "php83", "php84", "php85", "php86"];
+
 fn site_json(site: &FakeSite) -> Value {
+    let release = if site.zero_downtime { "/current" } else { "" };
+    let root = match site.root_directory.as_str() {
+        "/" => String::new(),
+        folder => folder.to_owned(),
+    };
+    let root_directory = format!("/home/{}/{}{release}{root}", site.user, site.name);
+    let (major, minor) = site.php_version.trim_start_matches("php").split_at(1);
+
     json!({
         "id": site.id,
         "type": "sites",
@@ -551,11 +607,23 @@ fn site_json(site: &FakeSite) -> Value {
             "name": site.name,
             "status": site.status,
             "user": site.user,
-            "app_type": site.app_type,
-            "php_version": "php85",
-            "web_directory": "/public",
+            "app_type": shown_app_type(&site.site_type),
+            "php_version": format!("PHP {major}.{minor}"),
+            "root_directory": root_directory,
+            "web_directory": format!("{root_directory}{}", site.web_directory),
+            "zero_downtime_deployments": site.zero_downtime,
         }
     })
+}
+
+fn shown_app_type(site_type: &str) -> &'static str {
+    match site_type {
+        "laravel" => "Laravel",
+        "php" => "PHP",
+        "static-html" => "Static HTML",
+        "nextjs" => "Next.js",
+        _ => "Custom",
+    }
 }
 
 fn query_value(query: &str, key: &str) -> Option<String> {

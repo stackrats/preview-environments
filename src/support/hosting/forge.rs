@@ -319,18 +319,31 @@ impl Hosting for Forge {
             )
             .await?;
         let attributes = site.attributes;
+        let user = attributes.user.unwrap_or_else(|| "forge".into());
+        let release_folder = match attributes.zero_downtime_deployments {
+            Some(true) => format!("/home/{user}/{}/current", attributes.name),
+            _ => format!("/home/{user}/{}", attributes.name),
+        };
+        let root_directory = attributes
+            .root_directory
+            .as_deref()
+            .map(|root| within(root, &release_folder));
+        let web_directory = attributes
+            .web_directory
+            .as_deref()
+            .map(|web| within(web, attributes.root_directory.as_deref().unwrap_or(&release_folder)));
 
         Ok(Template {
             id: site.id,
             domain: attributes.name,
-            user: attributes.user.unwrap_or_else(|| "forge".into()),
+            user,
             env,
             deploy_script,
             settings: json!({
-                "type": attributes.app_type,
-                "php_version": attributes.php_version,
-                "web_directory": attributes.web_directory,
-                "root_directory": attributes.root_directory,
+                "type": attributes.app_type.as_deref().map(site_type),
+                "php_version": attributes.php_version.as_deref().and_then(php_version),
+                "web_directory": web_directory,
+                "root_directory": root_directory,
                 "zero_downtime_deployments": attributes.zero_downtime_deployments,
             }),
         })
@@ -359,7 +372,7 @@ impl Hosting for Forge {
     async fn create_site(&self, new_site: &NewSite) -> laravel::Result<Site> {
         let settings = &new_site.template.settings;
         let mut body = json!({
-            "type": settings["type"].as_str().unwrap_or("php"),
+            "type": settings["type"].as_str().unwrap_or("other"),
             "name": new_site.domain,
             "domain_mode": self.domain_mode,
             "www_redirect_type": "none",
@@ -775,4 +788,38 @@ fn default_api_url() -> String {
 
 fn default_domain_mode() -> String {
     "custom".into()
+}
+
+fn site_type(app_type: &str) -> String {
+    const SITE_TYPES: [&str; 9] = [
+        "laravel",
+        "symfony",
+        "statamic",
+        "wordpress",
+        "phpmyadmin",
+        "php",
+        "nextjs",
+        "nuxtjs",
+        "static-html",
+    ];
+    let site_type = app_type.to_ascii_lowercase().replace('.', "").replace(' ', "-");
+
+    match SITE_TYPES.contains(&site_type.as_str()) {
+        true => site_type,
+        false => "other".into(),
+    }
+}
+
+fn php_version(shown: &str) -> Option<String> {
+    let digits: String = shown.chars().filter(char::is_ascii_digit).collect();
+
+    (!digits.is_empty()).then(|| format!("php{digits}"))
+}
+
+fn within(path: &str, folder: &str) -> String {
+    match path.strip_prefix(folder) {
+        Some("") => "/".into(),
+        Some(rest) if rest.starts_with('/') => rest.into(),
+        _ => path.into(),
+    }
 }
